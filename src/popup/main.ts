@@ -1,5 +1,9 @@
 import browser from 'webextension-polyfill'
 import config from '../config'
+import { AWClient, FetchError } from 'aw-client'
+import { getBucketId } from '../background/client'
+import { getBrowser } from '../background/helpers'
+import { buildDomainTimeQuery, formatDuration } from './domain-time'
 import {
   getBaseUrl,
   getConsentStatus,
@@ -12,10 +16,14 @@ import {
   getBrowserName,
   getHostname,
   getProfileName,
+  getSharedBucket,
+  isSharedBucketActive,
+  getApiKey,
+  getShowDomainTime,
   getSyncErrorStatus,
 } from '../storage'
 import { connectionHint } from './connectionHint'
-import { openSettingsPage } from './settings'
+import { createSettingsOpener } from './settings'
 
 function setConnected(connected: boolean | undefined) {
   const connectedColor = connected ? '#00AA00' : '#FF0000'
@@ -54,6 +62,14 @@ function setSyncDate(date: string | undefined) {
   const statusLastSync = document.getElementById('status-last-sync')
   if (!statusLastSync) throw Error('Status last sync is not defined')
   statusLastSync.innerHTML = lastSyncString
+}
+
+async function renderSharedBucketWarning(enabled: boolean) {
+  const warning = document.getElementById('shared-bucket-warning')
+  if (!warning) throw Error('Shared bucket warning is not defined')
+  warning.hidden = !(
+    enabled && isSharedBucketActive(await getSharedBucket(), new Date())
+  )
 }
 
 async function renderStatus() {
@@ -99,6 +115,8 @@ async function renderStatus() {
   setSyncDate(syncStatus.date)
   watchSyncDate(setSyncDate)
 
+  await renderSharedBucketWarning(enabled)
+
   // Testing
   if (config.isDevelopment) {
     const element = document.getElementById('testing-notice')!
@@ -132,6 +150,49 @@ async function renderStatus() {
   profileElement.innerText = profileName ?? 'default'
 }
 
+async function renderDomainTime() {
+  const line = document.getElementById('domain-time')!
+  try {
+    if (!(await getShowDomainTime())) return
+    const [tab] = await browser.tabs.query({
+      active: true,
+      currentWindow: true,
+    })
+    const request = buildDomainTimeQuery(await getBucketId(), tab?.url, {
+      browser: await getBrowser(),
+      hostname: await getHostname(),
+    })
+    if (!request) return
+
+    line.hidden = false
+    line.textContent = `Today on ${request.hostname}: loading…`
+    line.title =
+      'Time this browser was in front with this site open, while you were not away, as the web UI counts it. Updated when the popup opens.'
+    const client = new AWClient('aw-popup', {
+      testing: config.isDevelopment,
+      baseURL: await getBaseUrl(),
+      token: await getApiKey(),
+      timeout: 5000,
+    })
+    const [seconds] = await client.query(request.timeperiods, request.query)
+    if (
+      typeof seconds !== 'number' ||
+      !Number.isFinite(seconds) ||
+      seconds < 0
+    ) {
+      throw Error('Invalid duration returned by server')
+    }
+    line.textContent = `Today on ${request.hostname}: ${formatDuration(seconds)}`
+  } catch (error) {
+    if (!line.hidden)
+      line.textContent =
+        error instanceof FetchError && error.response.status === 403
+          ? 'Time today unavailable — server denied query access (see settings).'
+          : 'Time today unavailable — check the ActivityWatch server.'
+    console.warn('Unable to load time on current site:', error)
+  }
+}
+
 function domListeners() {
   const enabledCheckbox = document.getElementById('status-enabled-checkbox')
   if (!(enabledCheckbox instanceof HTMLInputElement))
@@ -139,6 +200,7 @@ function domListeners() {
   enabledCheckbox.addEventListener('change', async () => {
     const enabled = enabledCheckbox.checked
     setEnabled(enabled)
+    renderSharedBucketWarning(enabled)
   })
 
   const consentButton = document.getElementById('status-consent-btn')!
@@ -152,14 +214,30 @@ function domListeners() {
   const settingsButton = document.getElementById('settings-btn')
   if (!(settingsButton instanceof HTMLAnchorElement))
     throw Error('Settings button is not a link')
+  const openSettings = createSettingsOpener(getPlatformOs, {
+    openOptionsPage: browser.runtime.openOptionsPage,
+    getURL: (path) => browser.runtime.getURL(path),
+    createTab: (properties) => browser.tabs.create(properties),
+  })
   settingsButton.addEventListener('click', (event) => {
     event.preventDefault()
-    openSettingsPage({
-      openOptionsPage: browser.runtime.openOptionsPage,
-      getURL: (path) => browser.runtime.getURL(path),
-      createTab: (properties) => browser.tabs.create(properties),
-    }).catch((error) => console.error('Failed to open settings page:', error))
+    void openSettings().catch((error) =>
+      console.error('Failed to open settings page:', error),
+    )
   })
+}
+
+async function getPlatformOs(): Promise<string | undefined> {
+  try {
+    const platform = await browser.runtime.getPlatformInfo()
+    return platform.os
+  } catch (error) {
+    console.warn(
+      'Could not read platform info, opening settings in a tab:',
+      error,
+    )
+    return undefined
+  }
 }
 
 async function initSupportNudge() {
@@ -192,3 +270,4 @@ async function initSupportNudge() {
 renderStatus()
 domListeners()
 initSupportNudge()
+void renderDomainTime()
