@@ -4,6 +4,7 @@ import {
   heartbeatAlarmListener,
   sendInitialHeartbeat,
   tabActivatedListener,
+  tabRemovedListener,
   tabUpdatedListener,
   windowFocusChangedListener,
 } from './heartbeat'
@@ -113,6 +114,7 @@ browser.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   await Promise.all([clientReady, consentReady])
   return tabUpdatedListener(client)(tabId, changeInfo, tab)
 })
+browser.tabs.onRemoved.addListener(tabRemovedListener)
 // Firefox for Android has no windows API.
 browser.windows?.onFocusChanged.addListener(async (windowId) => {
   await Promise.all([clientReady, consentReady])
